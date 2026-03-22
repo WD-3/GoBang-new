@@ -1185,7 +1185,19 @@
         </div>
     </div>
 
-    <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+    <script src="https://cdn.bootcdn.net/ajax/libs/socket.io/4.5.4/socket.io.min.js"></script>
+        <script>
+            // 如果 Socket.IO 加载失败，使用空实现
+            if (typeof io === 'undefined') {
+                window.io = function() {
+                    return {
+                        on: function() {},
+                        emit: function() {}
+                    };
+                };
+                console.warn('Socket.IO 加载失败，使用降级模式');
+            }
+        </script>
     <script>
         let currentGameId = null;
         let boardSize = 15;

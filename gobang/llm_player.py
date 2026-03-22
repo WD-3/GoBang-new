@@ -63,7 +63,7 @@ class OllamaClient(LLMClient):
         model: str = "gemma3:1b",
         base_url: str = "http://localhost:11434",
         timeout: float = 60.0,
-        temperature: float = 0.5,
+        temperature: float = 0.1,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -164,7 +164,7 @@ class OpenAICompatibleClient(LLMClient):
         base_url: str = "https://api.openai.com/v1",
         api_key: str = "",
         timeout: float = 60.0,
-        temperature: float = 0.5,
+        temperature: float = 0.1,
     ):
         self.model = model
         self.base_url = base_url.rstrip("/")
