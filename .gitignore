@@ -163,3 +163,5 @@ build/
 # Game records (optional - uncomment if you don't want to track game files)
 # *.json
 # data/games/
+# Windows reserved device name ghost entry
+nul

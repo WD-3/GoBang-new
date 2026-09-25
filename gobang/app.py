@@ -191,13 +191,13 @@ def api_auto_move(game_id: str):
         else:
             print(f"[AUTO] 游戏{game_id}不在llm_players中")
 
-    # 超时判负
+    # Timeout loss
     if timeout_occurred:
         loser = "BLACK" if current_stone == Stone.BLACK else "WHITE"
         winner = "WHITE" if current_stone == Stone.BLACK else "BLACK"
-        winner_cn = "白方" if winner == "WHITE" else "黑方"
-        loser_cn = "黑方" if loser == "BLACK" else "白方"
-        print(f"[AUTO] {loser_cn}超时，{winner_cn}获胜！")
+        winner_en = "White" if winner == "WHITE" else "Black"
+        loser_en = "Black" if loser == "BLACK" else "White"
+        print(f"[AUTO] {loser_en} timed out, {winner_en} wins!")
 
         # 设置游戏状态为获胜
         if winner == "BLACK":
@@ -212,7 +212,7 @@ def api_auto_move(game_id: str):
                     "timeout": True,
                     "timeout_player": loser,
                     "winner": winner,
-                    "message": f"{loser_cn}响应超时({TIMEOUT_SECONDS}秒)，{winner_cn}获胜！",
+                    "message": f"{loser_en} timed out ({TIMEOUT_SECONDS}s), {winner_en} wins!",
                 },
                 game_id=game_id,
             ).to_dict()

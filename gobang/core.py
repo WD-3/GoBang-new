@@ -412,49 +412,17 @@ class Game:
         return True
 
     def _is_forbidden_move(self, pos: Position) -> bool:
-        """Check if move is forbidden in Renju rules (for black only)."""
-        # Renju rules:
-        # 1. Double-three: two open threes at once
-        # 2. Double-four: two fours at once
-        # 3. Overline: six or more in a row
+        """Check if move is forbidden in Renju rules (for black only).
 
-        # Temporarily place the stone
-        self.board.set(pos, Stone.BLACK)
+        Renju (连珠) forbidden moves for black:
+        - 三三 (double three) / 四四 (double four) / 长连 (overline, 6+ in a row)
 
-        # Check overline
-        if self._count_max_line(pos, Stone.BLACK) >= 6:
-            self.board.set(pos, Stone.EMPTY)
-            return True
+        委托给 pattern_engine.ForbiddenDetector 做完整、正确的检测。
+        使用函数内局部导入：pattern_engine 已从 gobang.core 导入，顶层导入会形成循环依赖。
+        """
+        from gobang.pattern_engine import ForbiddenDetector
 
-        # Count open threes and fours
-        open_threes = self._count_pattern(pos, Stone.BLACK, "open_three")
-        fours = self._count_pattern(pos, Stone.BLACK, "four")
-
-        self.board.set(pos, Stone.EMPTY)
-
-        if open_threes >= 2 or fours >= 2:
-            return True
-
-        return False
-
-    def _count_max_line(self, pos: Position, stone: Stone) -> int:
-        """Count maximum consecutive stones through position."""
-        directions = [(0, 1), (1, 0), (1, 1), (1, -1)]
-        max_count = 0
-
-        for dr, dc in directions:
-            count = 1
-            count += self.board.count_consecutive(pos, stone, (dr, dc)) - 1
-            count += self.board.count_consecutive(pos, stone, (-dr, -dc)) - 1
-            max_count = max(max_count, count)
-
-        return max_count
-
-    def _count_pattern(self, pos: Position, stone: Stone, pattern: str) -> int:
-        """Count pattern occurrences through position."""
-        # Simplified pattern counting
-        # TODO: Implement proper pattern detection
-        return 0
+        return ForbiddenDetector(self.board).is_forbidden(pos, Stone.BLACK)
 
     def make_move(self, pos: Position, thinking_time_ms: int = 0) -> Tuple[bool, str]:
         """

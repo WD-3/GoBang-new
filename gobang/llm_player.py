@@ -111,6 +111,16 @@ class OllamaClient(LLMClient):
             },
         }
 
+        # Qwen3 系列默认开启思考模式，思考 token 会吃掉 num_predict 配额导致正文为空；
+        # 此处显式禁用思考，保证坐标能正常输出（与论文互搏实验的调用条件一致）
+        if "qwen3" in self.model:
+            payload["think"] = False
+            payload["system"] = (
+                "你是一个五子棋选手。你的回答必须只包含一步落子坐标，"
+                "格式严格为“落子：X数字”（如“落子：H8”）。"
+                "不要输出任何解释、思考过程或其他内容。"
+            )
+
         response = client.post(
             f"{self.base_url}/api/generate",
             json=payload,
@@ -135,6 +145,9 @@ class OllamaClient(LLMClient):
                 "num_predict": kwargs.get("max_tokens", 100),
             },
         }
+
+        if "qwen3" in self.model:
+            payload["think"] = False
 
         response = client.post(
             f"{self.base_url}/api/chat",
