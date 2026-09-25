@@ -104,6 +104,9 @@ def api_get_game(game_id: str):
 @app.route("/api/games/<game_id>", methods=["DELETE"])
 def api_delete_game(game_id: str):
     result = delete_game(game_id)
+    if game_id in llm_players:
+        del llm_players[game_id]
+        print(f"[DELETE] Cleaned up LLM players for game {game_id}")
     if game_id in games:
         del games[game_id]
     if game_id in llm_players:
@@ -129,9 +132,9 @@ def api_make_move(game_id: str):
 def api_auto_move(game_id: str):
     import time
     import threading
-    
-    TIMEOUT_SECONDS = 20  # 超时时间20秒
-    
+
+    TIMEOUT_SECONDS = 120  # 超时时间 120 秒（2 分钟）
+
     print(f"[AUTO] 收到自动对弈请求 game_id={game_id}")
     if game_id not in games:
         return jsonify(ToolResult.fail("Game not found").to_dict())
@@ -159,25 +162,25 @@ def api_auto_move(game_id: str):
             llm_player = llm_players[game_id].get(current_stone)
             if llm_player:
                 print(f"[AUTO] 调用LLM get_move, 超时设置{TIMEOUT_SECONDS}秒...")
-                
+
                 # 使用线程实现超时
-                result_container = {'pos': None, 'time': 0, 'done': False}
-                
+                result_container = {"pos": None, "time": 0, "done": False}
+
                 def call_llm():
                     try:
-                        result_container['pos'] = llm_player.get_move(game)
-                        result_container['time'] = llm_player.last_thinking_time_ms
+                        result_container["pos"] = llm_player.get_move(game)
+                        result_container["time"] = llm_player.last_thinking_time_ms
                     except Exception as e:
                         print(f"[AUTO] LLM错误: {e}")
-                    result_container['done'] = True
-                
+                    result_container["done"] = True
+
                 thread = threading.Thread(target=call_llm)
                 thread.start()
                 thread.join(timeout=TIMEOUT_SECONDS)
-                
-                if result_container['done']:
-                    pos = result_container['pos']
-                    thinking_time_ms = result_container['time']
+
+                if result_container["done"]:
+                    pos = result_container["pos"]
+                    thinking_time_ms = result_container["time"]
                     print(f"[AUTO] LLM返回: {pos}, 耗时: {thinking_time_ms}ms")
                 else:
                     # 超时了
@@ -188,30 +191,32 @@ def api_auto_move(game_id: str):
         else:
             print(f"[AUTO] 游戏{game_id}不在llm_players中")
 
-    # 超时判负
+    # Timeout loss
     if timeout_occurred:
         loser = "BLACK" if current_stone == Stone.BLACK else "WHITE"
         winner = "WHITE" if current_stone == Stone.BLACK else "BLACK"
-        winner_cn = "白方" if winner == "WHITE" else "黑方"
-        loser_cn = "黑方" if loser == "BLACK" else "白方"
-        print(f"[AUTO] {loser_cn}超时，{winner_cn}获胜！")
-        
+        winner_en = "White" if winner == "WHITE" else "Black"
+        loser_en = "Black" if loser == "BLACK" else "White"
+        print(f"[AUTO] {loser_en} timed out, {winner_en} wins!")
+
         # 设置游戏状态为获胜
         if winner == "BLACK":
             game.state = GameState.BLACK_WIN
         else:
             game.state = GameState.WHITE_WIN
-        
-        return jsonify(ToolResult.ok(
-            data={
-                **game.get_game_state(),
-                "timeout": True,
-                "timeout_player": loser,
-                "winner": winner,
-                "message": f"{loser_cn}响应超时({TIMEOUT_SECONDS}秒)，{winner_cn}获胜！"
-            },
-            game_id=game_id
-        ).to_dict())
+
+        return jsonify(
+            ToolResult.ok(
+                data={
+                    **game.get_game_state(),
+                    "timeout": True,
+                    "timeout_player": loser,
+                    "winner": winner,
+                    "message": f"{loser_en} timed out ({TIMEOUT_SECONDS}s), {winner_en} wins!",
+                },
+                game_id=game_id,
+            ).to_dict()
+        )
 
     if pos is None:
         print(f"[AUTO] 获取移动失败, pos为None")
@@ -305,22 +310,27 @@ def api_performance():
         "gpu_utilization": 0,
         "gpu_available": False,
     }
-    
+
     try:
         import psutil
+
         perf["cpu_percent"] = psutil.cpu_percent(interval=0.1)
         perf["memory_percent"] = psutil.virtual_memory().percent
     except ImportError:
         pass
-    
+
     # Try to get NVIDIA GPU info
     try:
         if platform.system() == "Windows":
             result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,memory.total,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
                 capture_output=True,
                 text=True,
-                timeout=5
+                timeout=5,
             )
             if result.returncode == 0:
                 lines = result.stdout.strip().split("\n")
@@ -330,12 +340,14 @@ def api_performance():
                         mem_used = float(parts[0])
                         mem_total = float(parts[1])
                         gpu_util = float(parts[2])
-                        perf["gpu_memory_percent"] = round((mem_used / mem_total) * 100, 1) if mem_total > 0 else 0
+                        perf["gpu_memory_percent"] = (
+                            round((mem_used / mem_total) * 100, 1) if mem_total > 0 else 0
+                        )
                         perf["gpu_utilization"] = gpu_util
                         perf["gpu_available"] = True
     except Exception:
         pass
-    
+
     return jsonify(perf)
 
 
@@ -343,49 +355,49 @@ def api_performance():
 def api_analyze_game(game_id: str):
     """
     分析游戏中的关键失误（错过必杀/未阻挡必杀）。
-    
+
     关键失误定义：
     1. 错过必杀：自己有活三/活四但没有继续发展
     2. 未阻挡必杀：对手有活三/活四但没有去堵
     """
     from gobang.pattern_engine import PatternEngine, PatternType
     from gobang.core import Board, Stone, Position
-    
+
     if game_id not in games:
         return jsonify(ToolResult.fail("Game not found").to_dict())
-    
+
     game = games[game_id]
     moves = game.moves
-    
+
     black_errors = 0
     white_errors = 0
-    
+
     # 模拟重放游戏，分析每一步
     replay_board = Board(game.board_size)
-    
+
     for i, move in enumerate(moves):
         current_stone = Stone.BLACK if i % 2 == 0 else Stone.WHITE
         opponent_stone = Stone.WHITE if current_stone == Stone.BLACK else Stone.BLACK
-        
+
         # 在下棋之前分析局面
         if i > 0:  # 第一步不分析
             engine = PatternEngine(replay_board, game.rule_mode)
-            
+
             # 检查当前玩家的棋型
             my_patterns = engine.count_patterns(current_stone)
             opp_patterns = engine.count_patterns(opponent_stone)
-            
+
             has_my_open_four = my_patterns.get(PatternType.OPEN_FOUR, 0) > 0
             has_my_open_three = my_patterns.get(PatternType.OPEN_THREE, 0) > 0
             has_my_rush_four = my_patterns.get(PatternType.RUSH_FOUR, 0) > 0
-            
+
             has_opp_open_four = opp_patterns.get(PatternType.OPEN_FOUR, 0) > 0
             has_opp_open_three = opp_patterns.get(PatternType.OPEN_THREE, 0) > 0
             has_opp_rush_four = opp_patterns.get(PatternType.RUSH_FOUR, 0) > 0
-            
+
             move_pos = move.position
             is_error = False
-            
+
             # 检查是否错过必杀：自己有活四或冲四但没有发展
             if has_my_open_four or has_my_rush_four:
                 # 检查这一步是否形成了五连
@@ -396,7 +408,7 @@ def api_analyze_game(game_id: str):
                 if new_patterns.get(PatternType.FIVE, 0) == 0:
                     # 有活四/冲四但没有下完成五连
                     is_error = True
-            
+
             # 检查是否未阻挡必杀：对手有活四或冲四但没有堵
             elif has_opp_open_four or has_opp_rush_four:
                 # 检查这一步是否堵住了对手的威胁
@@ -404,10 +416,13 @@ def api_analyze_game(game_id: str):
                 test_board.place_stone(move_pos, current_stone)
                 test_engine = PatternEngine(test_board, game.rule_mode)
                 new_opp_patterns = test_engine.count_patterns(opponent_stone)
-                if new_opp_patterns.get(PatternType.OPEN_FOUR, 0) > 0 or new_opp_patterns.get(PatternType.RUSH_FOUR, 0) > 0:
+                if (
+                    new_opp_patterns.get(PatternType.OPEN_FOUR, 0) > 0
+                    or new_opp_patterns.get(PatternType.RUSH_FOUR, 0) > 0
+                ):
                     # 对手仍然有活四/冲四，没有堵住
                     is_error = True
-            
+
             # 检查是否错过发展活三：自己有活三但没有发展成活四/冲四
             elif has_my_open_three:
                 test_board = replay_board.copy()
@@ -415,42 +430,50 @@ def api_analyze_game(game_id: str):
                 test_engine = PatternEngine(test_board, game.rule_mode)
                 new_patterns = test_engine.count_patterns(current_stone)
                 # 如果下完这步后没有形成活四或冲四，而且也没有堵对手活三
-                if (new_patterns.get(PatternType.OPEN_FOUR, 0) == 0 and 
-                    new_patterns.get(PatternType.RUSH_FOUR, 0) == 0 and
-                    not has_opp_open_three):  # 如果对手也有活三，可能需要先防守
+                if (
+                    new_patterns.get(PatternType.OPEN_FOUR, 0) == 0
+                    and new_patterns.get(PatternType.RUSH_FOUR, 0) == 0
+                    and not has_opp_open_three
+                ):  # 如果对手也有活三，可能需要先防守
                     is_error = True
-            
+
             # 检查是否未阻挡对手活三
             elif has_opp_open_three:
                 test_board = replay_board.copy()
                 test_board.place_stone(move_pos, current_stone)
                 test_engine = PatternEngine(test_board, game.rule_mode)
                 new_opp_patterns = test_engine.count_patterns(opponent_stone)
-                if new_opp_patterns.get(PatternType.OPEN_THREE, 0) >= opp_patterns.get(PatternType.OPEN_THREE, 0):
+                if new_opp_patterns.get(PatternType.OPEN_THREE, 0) >= opp_patterns.get(
+                    PatternType.OPEN_THREE, 0
+                ):
                     # 对手的活三没有被堵住
                     # 但如果自己这步形成了更大威胁，不算失误
                     my_new_patterns = test_engine.count_patterns(current_stone)
-                    if (my_new_patterns.get(PatternType.OPEN_FOUR, 0) == 0 and
-                        my_new_patterns.get(PatternType.RUSH_FOUR, 0) == 0):
+                    if (
+                        my_new_patterns.get(PatternType.OPEN_FOUR, 0) == 0
+                        and my_new_patterns.get(PatternType.RUSH_FOUR, 0) == 0
+                    ):
                         is_error = True
-            
+
             if is_error:
                 if current_stone == Stone.BLACK:
                     black_errors += 1
                 else:
                     white_errors += 1
-        
+
         # 执行这一步
         replay_board.place_stone(move.position, current_stone)
-    
-    return jsonify({
-        "success": True,
-        "data": {
-            "black_errors": black_errors,
-            "white_errors": white_errors,
-            "total_moves": len(moves),
+
+    return jsonify(
+        {
+            "success": True,
+            "data": {
+                "black_errors": black_errors,
+                "white_errors": white_errors,
+                "total_moves": len(moves),
+            },
         }
-    })
+    )
 
 
 @socketio.on("connect")
@@ -483,6 +506,9 @@ def handle_leave_game(data):
 
 def _setup_llm_players(game_id: str, game: Game):
     llm_players[game_id] = {}
+    import time
+
+    print(f"[_setup_llm_players] Creating NEW LLM players for game {game_id} at {time.time()}")
     print(f"Setting up LLM players for game {game_id}")
     print(f"Black player type: {game.black_player.player_type}, config: {game.black_player.config}")
     print(f"White player type: {game.white_player.player_type}, config: {game.white_player.config}")
@@ -490,23 +516,27 @@ def _setup_llm_players(game_id: str, game: Game):
     if game.black_player.player_type == PlayerType.LLM:
         config = game.black_player.config
         model = config.get("model", "gemma3:1b")
-        print(f"Creating black LLM player with model: {model}")
+        temperature = config.get("temperature", 0.1)
+        print(f"[LLM] BLACK player created: model={model}, temp={temperature}, game={game_id}")
         llm_players[game_id][Stone.BLACK] = create_llm_player(
             Stone.BLACK,
             provider=config.get("provider", "ollama"),
             model=model,
             base_url=config.get("base_url"),
+            temperature=temperature,
         )
 
     if game.white_player.player_type == PlayerType.LLM:
         config = game.white_player.config
         model = config.get("model", "gemma3:1b")
-        print(f"Creating white LLM player with model: {model}")
+        temperature = config.get("temperature", 0.1)
+        print(f"[LLM] WHITE player created: model={model}, temp={temperature}, game={game_id}")
         llm_players[game_id][Stone.WHITE] = create_llm_player(
             Stone.WHITE,
             provider=config.get("provider", "ollama"),
             model=model,
             base_url=config.get("base_url"),
+            temperature=temperature,
         )
 
 

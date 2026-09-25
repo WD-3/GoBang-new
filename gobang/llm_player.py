@@ -19,7 +19,7 @@ References:
 [2] Pattern-based evaluation from gobang.pattern_engine
 """
 
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from abc import ABC, abstractmethod
 import time
 import re
@@ -106,9 +106,20 @@ class OllamaClient(LLMClient):
             "stream": False,
             "options": {
                 "temperature": kwargs.get("temperature", self.temperature),
+                "seed": -1,
                 "num_predict": kwargs.get("max_tokens", 100),
             },
         }
+
+        # Qwen3 系列默认开启思考模式，思考 token 会吃掉 num_predict 配额导致正文为空；
+        # 此处显式禁用思考，保证坐标能正常输出（与论文互搏实验的调用条件一致）
+        if "qwen3" in self.model:
+            payload["think"] = False
+            payload["system"] = (
+                "你是一个五子棋选手。你的回答必须只包含一步落子坐标，"
+                "格式严格为“落子：X数字”（如“落子：H8”）。"
+                "不要输出任何解释、思考过程或其他内容。"
+            )
 
         response = client.post(
             f"{self.base_url}/api/generate",
@@ -134,6 +145,9 @@ class OllamaClient(LLMClient):
                 "num_predict": kwargs.get("max_tokens", 100),
             },
         }
+
+        if "qwen3" in self.model:
+            payload["think"] = False
 
         response = client.post(
             f"{self.base_url}/api/chat",
@@ -243,27 +257,26 @@ class LLMPlayer:
     Each player instance can have its own model and provider.
     """
 
-    MOVE_PROMPT_TEMPLATE = """你是五子棋(Gomoku/Five-in-a-Row)玩家。You are a Gomoku player.
-棋盘大小/Board size: {size}×{size}
+    MOVE_PROMPT_TEMPLATE = """你是五子棋选手。你是{color}方。
 
-当前棋盘/Current Board (·=空/empty, ●=黑/black, ○=白/white):
+棋盘 ({size}x{size}, ·=空, ●=黑, ○=白):
 {board_visual}
 
-你是{color}方。You are playing as {color_en}.
-{threat_analysis}
-{candidates_info}
+{threat_info}
 
-【规则/Rules】
-- 先连成5子者胜(横/竖/斜) / First to connect 5 stones wins (horizontal/vertical/diagonal)
-- 黑先 / Black moves first
+【重要提示】
+五子棋获胜不分方向！横向、竖向、斜向连成五子均可获胜。
+LLM 容易只关注横向，请务必检查竖向和斜向的棋型！
 
-【策略优先级/Strategy Priority】
-1. 己方有四连 → 立即落子获胜 / You have 4 in a row → WIN NOW
-2. 对手有四连 → 必须防守 / Opponent has 4 in a row → MUST BLOCK
-3. 己方有活三 → 进攻 / You have open-3 → ATTACK
-4. 对手有活三 → 防守 / Opponent has open-3 → DEFEND
+策略（按优先级）：
+1. 必胜：己方有四连（活四/冲四）→ 下连五点获胜
+2. 必防：对手有四连 → 必须堵连五点
+3. 进攻：己方有活三 → 发展成活四
+4. 防守：对手有活三 → 堵一端
+5. 无威胁：向空旷区域发展，形成长连线（优先延伸竖向或斜向的棋子）
 
-只输出一个坐标(如/H8)。Output only ONE coordinate (e.g., "H8"): """
+只输出坐标，格式：落子：H8
+"""
 
     def __init__(
         self,
@@ -278,6 +291,15 @@ class LLMPlayer:
         self.last_thinking_time_ms = 0
         self.model_info = client.get_model_info()
 
+    def _get_direction_name(self, direction: Tuple[int, int]) -> str:
+        dr, dc = direction
+        if dr == 0:
+            return "横向"
+        elif dc == 0:
+            return "竖向"
+        else:
+            return "斜向"
+
     def _analyze_threats(self, game: Game) -> str:
         board = game.board
         my_stone = self.stone
@@ -286,57 +308,82 @@ class LLMPlayer:
 
         lines = []
 
+        # 必胜点（连五）
         my_winning = engine.get_winning_moves(my_stone)
         if my_winning:
-            lines.append(
-                f"🎯 必胜/IMMEDIATE WIN: {', '.join(p.to_notation() for p in my_winning[:3])}"
-            )
+            lines.append(f"【必胜】己方连五：{', '.join(p.to_notation() for p in my_winning[:3])}")
 
         opp_winning = engine.get_winning_moves(opp_stone)
         if opp_winning:
-            lines.append(
-                f"🚨 必防/MUST BLOCK: {', '.join(p.to_notation() for p in opp_winning[:3])}"
-            )
+            lines.append(f"【必防】对手连五：{', '.join(p.to_notation() for p in opp_winning[:3])}")
 
-        vcf = VCFEngine(board, my_stone)
-        vcf_result = vcf.search()
-        if vcf_result and not my_winning:
-            lines.append(f"💡 VCF冲四胜: {vcf_result[0].to_notation()}")
+        # 活四/冲四分析
+        my_patterns = engine.find_patterns(my_stone)
+        opp_patterns = engine.find_patterns(opp_stone)
 
-        my_patterns = engine.count_patterns(my_stone)
-        opp_patterns = engine.count_patterns(opp_stone)
+        my_open_fours = [p for p in my_patterns if p.pattern_type == PatternType.OPEN_FOUR]
+        my_rush_fours = [p for p in my_patterns if p.pattern_type == PatternType.RUSH_FOUR]
+        opp_open_fours = [p for p in opp_patterns if p.pattern_type == PatternType.OPEN_FOUR]
+        opp_rush_fours = [p for p in opp_patterns if p.pattern_type == PatternType.RUSH_FOUR]
 
-        if my_patterns[PatternType.OPEN_FOUR] > 0:
-            lines.append(f"💪 己方活四/Open Four")
-        if opp_patterns[PatternType.OPEN_FOUR] > 0:
-            lines.append(f"⚠️ 对手活四/Opponent Open Four")
+        if my_open_fours:
+            pos = my_open_fours[0].positions[0]
+            d_name = self._get_direction_name(my_open_fours[0].direction)
+            lines.append(f"【进攻】己方{d_name}活四：{pos.to_notation()} 附近可发展")
+        if opp_open_fours:
+            pos = opp_open_fours[0].positions[0]
+            d_name = self._get_direction_name(opp_open_fours[0].direction)
+            lines.append(f"【防守】对手{d_name}活四：{pos.to_notation()} 附近需堵")
 
-        if my_patterns[PatternType.RUSH_FOUR] > 0 and not my_winning:
-            lines.append(f"⚔️ 己方冲四/Rush Four: {my_patterns[PatternType.RUSH_FOUR]}个")
+        if my_rush_fours and not my_winning:
+            pos = my_rush_fours[0].positions[0]
+            d_name = self._get_direction_name(my_rush_fours[0].direction)
+            lines.append(f"【进攻】己方{d_name}冲四：{pos.to_notation()} 附近可发展")
+        if opp_rush_fours and not opp_winning:
+            pos = opp_rush_fours[0].positions[0]
+            d_name = self._get_direction_name(opp_rush_fours[0].direction)
+            lines.append(f"【防守】对手{d_name}冲四：{pos.to_notation()} 附近需堵")
 
-        if my_patterns[PatternType.OPEN_THREE] > 0 and not my_winning:
-            lines.append(f"进攻/Attack - 活三/Open Three: {my_patterns[PatternType.OPEN_THREE]}个")
+        # 活三分析
+        my_open_threes = [p for p in my_patterns if p.pattern_type == PatternType.OPEN_THREE]
+        opp_open_threes = [p for p in opp_patterns if p.pattern_type == PatternType.OPEN_THREE]
 
-        if opp_patterns[PatternType.OPEN_THREE] > 0 and not opp_winning:
-            lines.append(
-                f"防守/Defend - 对手活三/Opponent Open Three: {opp_patterns[PatternType.OPEN_THREE]}个"
-            )
+        if my_open_threes and not my_open_fours and not my_rush_fours:
+            p = my_open_threes[0]
+            pos = p.positions[0]
+            d_name = self._get_direction_name(p.direction)
+            lines.append(f"【进攻】己方{d_name}活三：{pos.to_notation()} 附近可发展")
+        if opp_open_threes and not opp_open_fours and not opp_rush_fours:
+            p = opp_open_threes[0]
+            pos = p.positions[0]
+            d_name = self._get_direction_name(p.direction)
+            lines.append(f"【防守】对手{d_name}活三：{pos.to_notation()} 附近需堵")
 
-        if game.rule_mode.value == "renju" and my_stone == Stone.BLACK:
-            fd = ForbiddenDetector(board)
-            forbidden = fd.get_forbidden_positions()
-            if forbidden:
-                lines.append(
-                    f"⛔ 禁手/Forbidden: {', '.join(p.to_notation() for p in forbidden[:5])}"
-                )
-
-        return "\n".join(lines) if lines else ""
+        return "\n".join(lines) if lines else "【局面】无明显威胁，向空旷区域发展"
 
     def _get_candidates(self, game: Game) -> list:
         rule_move = get_best_move_rule_based(game)
         candidates = game.board.get_candidate_moves(distance=2)
-        center = game.board_size // 2
-        candidates.sort(key=lambda p: abs(p.row - center) + abs(p.col - center))
+
+        # 按战术价值排序，而不是距离中心
+        # 优先选择能形成棋型或阻挡对手的位置
+        def tactical_score(pos):
+            test_board = game.board.copy()
+            test_board.place_stone(pos, self.stone)
+            engine = PatternEngine(test_board, game.rule_mode)
+            my_patterns = engine.count_patterns(self.stone)
+            opp_patterns = engine.count_patterns(self.stone.opponent())
+
+            score = 0
+            score += my_patterns.get(PatternType.OPEN_FOUR, 0) * 1000
+            score += my_patterns.get(PatternType.RUSH_FOUR, 0) * 500
+            score += my_patterns.get(PatternType.OPEN_THREE, 0) * 100
+            score -= opp_patterns.get(PatternType.OPEN_FOUR, 0) * 1000
+            score -= opp_patterns.get(PatternType.RUSH_FOUR, 0) * 500
+            score -= opp_patterns.get(PatternType.OPEN_THREE, 0) * 100
+            return score
+
+        candidates.sort(key=tactical_score, reverse=True)
 
         if rule_move and rule_move in candidates:
             candidates.remove(rule_move)
@@ -353,7 +400,7 @@ class LLMPlayer:
 
         for attempt in range(self.max_retries):
             try:
-                response = self.client.generate(prompt, max_tokens=50)
+                response = self.client.generate(prompt, max_tokens=300)
                 self.last_response = response
 
                 position = self._parse_move(response, game.board_size)
@@ -375,23 +422,14 @@ class LLMPlayer:
     def _build_prompt(self, game: Game) -> str:
         board_visual = game.board.to_string()
         color = "黑(●)" if self.stone == Stone.BLACK else "白(○)"
-        color_en = "BLACK (●)" if self.stone == Stone.BLACK else "WHITE (○)"
 
-        threat_analysis = self._analyze_threats(game)
-        candidates = self._get_candidates(game)
-        candidates_info = (
-            f"【推荐位置/Suggested moves】{', '.join(p.to_notation() for p in candidates)}"
-            if candidates
-            else ""
-        )
+        threat_info = self._analyze_threats(game)
 
         return self.MOVE_PROMPT_TEMPLATE.format(
             size=game.board_size,
             board_visual=board_visual,
             color=color,
-            color_en=color_en,
-            threat_analysis=threat_analysis,
-            candidates_info=candidates_info,
+            threat_info=threat_info,
         )
 
     def _parse_move(self, response: str, board_size: int) -> Optional[Position]:
